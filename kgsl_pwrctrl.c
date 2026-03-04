@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2010-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/clk/qcom.h>
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/of_device.h>
-#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -18,6 +17,7 @@
 
 #include "kgsl_device.h"
 #include "kgsl_bus.h"
+#include "kgsl_power_trace.h"
 #include "kgsl_pwrscale.h"
 #include "kgsl_sysfs.h"
 #include "kgsl_trace.h"
@@ -252,7 +252,7 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 			pwr->previous_pwrlevel,
 			pwr->pwrlevels[old_level].gpu_freq);
 
-	trace_gpu_frequency(pwrlevel->gpu_freq/1000, 0);
+	KGSL_TRACE_GPU_FREQ(pwrlevel->gpu_freq/1000, 0);
 
 	/*  Update the bus after GPU clock decreases. */
 	if (new_level > old_level)
@@ -315,7 +315,7 @@ void kgsl_pwrctrl_set_constraint(struct kgsl_device *device,
 		kgsl_pwrctrl_pwrlevel_change(device, constraint);
 		/* Trace the constraint being set by the driver */
 		trace_kgsl_constraint(device, pwrc_old->type, constraint, 1);
-	} else if (pwrc_old->type == pwrc->type) {
+	} else if ((pwrc_old->type == pwrc->type) && (pwrc_old->sub_type == pwrc->sub_type)) {
 		pwrc_old->owner_id = id;
 		pwrc_old->owner_timestamp = ts;
 		pwrc_old->expires = jiffies +
@@ -412,8 +412,9 @@ static void kgsl_pwrctrl_min_pwrlevel_set(struct kgsl_device *device,
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
 	mutex_lock(&device->mutex);
-	if (level >= pwr->num_pwrlevels)
-		level = pwr->num_pwrlevels - 1;
+
+	if (level > pwr->min_render_pwrlevel)
+		level = pwr->min_render_pwrlevel;
 
 	/* You can't set a minimum power level lower than the maximum */
 	if (level < pwr->max_pwrlevel)
@@ -701,6 +702,9 @@ static ssize_t __force_on_store(struct device *dev,
 	unsigned int val = 0;
 	struct kgsl_device *device = dev_get_drvdata(dev);
 	int ret;
+
+	if (gmu_core_gpmu_isenabled(device))
+		return -EOPNOTSUPP;
 
 	ret = kstrtou32(buf, 0, &val);
 	if (ret)
@@ -1301,132 +1305,70 @@ int kgsl_pwrctrl_axi(struct kgsl_device *device, bool state)
 	return 0;
 }
 
-static int kgsl_genpd_disable_wait(struct device *dev, u32 timeout)
-{
-	ktime_t tout = ktime_add_us(ktime_get(), timeout * USEC_PER_MSEC);
-	int ret;
-
-	ret = pm_runtime_put_sync(dev);
-	if (ret < 0)
-		return ret;
-
-	for (;;) {
-		if (!kgsl_genpd_is_enabled(dev))
-			return 0;
-
-		if (ktime_compare(ktime_get(), tout) > 0)
-			return (!kgsl_genpd_is_enabled(dev) ? 0 : -ETIMEDOUT);
-
-		usleep_range((100 >> 2) + 1, 100);
-	}
-}
-
-static int kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
-{
-	ktime_t tout = ktime_add_us(ktime_get(), timeout * USEC_PER_MSEC);
-	int ret;
-
-	ret = regulator_disable(reg);
-	if (ret)
-		return ret;
-
-	for (;;) {
-		if (!regulator_is_enabled(reg))
-			return 0;
-
-		if (ktime_compare(ktime_get(), tout) > 0)
-			return (!regulator_is_enabled(reg) ? 0 : -ETIMEDOUT);
-
-		usleep_range((100 >> 2) + 1, 100);
-	}
-}
-
 int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct regulator *regulator = pwr->cx_gdsc;
 	int ret;
 
-	if (!pwr->cx_regulator && !pwr->cx_pd)
+	if (IS_ERR_OR_NULL(regulator))
 		return 0;
 
 	ret = wait_for_completion_timeout(&pwr->cx_gdsc_gate, msecs_to_jiffies(5000));
 	if (!ret) {
+		dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
 		/* Dump the cx regulator consumer list */
-		if (pwr->cx_regulator) {
-			dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
-			qcom_clk_dump(NULL, pwr->cx_regulator, false);
-		} else {
-			dev_err(device->dev, "GPU CX wait timeout\n");
-		}
+		qcom_clk_dump(NULL, regulator, false);
 	}
 
-	if (pwr->cx_regulator)
-		ret = regulator_enable(pwr->cx_regulator);
-	else
-		ret = pm_runtime_resume_and_get(pwr->cx_pd);
-
+	ret = regulator_enable(regulator);
 	if (ret)
-		dev_err(device->dev, "Failed to enable CX gdsc, error %d\n", ret);
+		dev_err(device->dev, "Failed to enable CX regulator: %d\n", ret);
 
 	kgsl_mmu_send_tlb_hint(&device->mmu, false);
 	pwr->cx_gdsc_wait = false;
 	return ret;
 }
 
-int kgsl_pwrctrl_enable_gx_gdsc(struct kgsl_device *device)
+static int kgsl_pwtctrl_enable_gx_gdsc(struct kgsl_device *device)
 {
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct regulator *regulator = device->pwrctrl.gx_gdsc;
 	int ret;
 
-	if (!pwr->gx_regulator && !pwr->gx_pd)
+	if (IS_ERR_OR_NULL(regulator))
 		return 0;
 
-	if (pwr->gx_regulator)
-		ret = regulator_enable(pwr->gx_regulator);
-	else
-		ret = pm_runtime_resume_and_get(pwr->gx_pd);
-
+	ret = regulator_enable(regulator);
 	if (ret)
-		dev_err(device->dev, "Failed to enable GX gdsc, error %d\n", ret);
-
+		dev_err(device->dev, "Failed to enable GX regulator: %d\n", ret);
 	return ret;
 }
 
 void kgsl_pwrctrl_disable_cx_gdsc(struct kgsl_device *device)
 {
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct regulator *regulator = device->pwrctrl.cx_gdsc;
 
-	if (!pwr->cx_regulator && !pwr->cx_pd)
+	if (IS_ERR_OR_NULL(regulator))
 		return;
 
 	kgsl_mmu_send_tlb_hint(&device->mmu, true);
-	reinit_completion(&pwr->cx_gdsc_gate);
-	pwr->cx_gdsc_wait = true;
-
-	if (pwr->cx_regulator)
-		regulator_disable(pwr->cx_regulator);
-	else
-		pm_runtime_put_sync(pwr->cx_pd);
+	reinit_completion(&device->pwrctrl.cx_gdsc_gate);
+	device->pwrctrl.cx_gdsc_wait = true;
+	regulator_disable(regulator);
 }
 
-void kgsl_pwrctrl_disable_gx_gdsc(struct kgsl_device *device)
+static void kgsl_pwrctrl_disable_gx_gdsc(struct kgsl_device *device)
 {
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int ret;
+	struct regulator *regulator = device->pwrctrl.gx_gdsc;
 
-	if (!pwr->gx_regulator && !pwr->gx_pd)
+	if (IS_ERR_OR_NULL(regulator))
 		return;
 
-	if (pwr->gx_regulator)
-		ret = kgsl_regulator_disable_wait(pwr->gx_regulator, 200);
-	else
-		ret = kgsl_genpd_disable_wait(pwr->gx_pd, 200);
-
-	if (ret)
-		dev_err(device->dev, "vdd is stuck on, error %d\n", ret);
+	if (!kgsl_regulator_disable_wait(regulator, 200))
+		dev_err(device->dev, "Regulator vdd is stuck on\n");
 }
 
-static int enable_gdscs(struct kgsl_device *device)
+static int enable_regulators(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int ret;
@@ -1438,10 +1380,10 @@ static int enable_gdscs(struct kgsl_device *device)
 	if (!ret) {
 		/* Set parent in retention voltage to power up vdd supply */
 		ret = kgsl_regulator_set_voltage(device->dev,
-				pwr->gx_regulator_parent,
-				pwr->gx_regulator_parent_min_corner);
+				pwr->gx_gdsc_parent,
+				pwr->gx_gdsc_parent_min_corner);
 		if (!ret)
-			ret = kgsl_pwrctrl_enable_gx_gdsc(device);
+			ret = kgsl_pwtctrl_enable_gx_gdsc(device);
 	}
 
 	if (ret) {
@@ -1453,123 +1395,26 @@ static int enable_gdscs(struct kgsl_device *device)
 	return 0;
 }
 
-#ifdef CONFIG_QCOM_KGSL_UPSTREAM
-static int kgsl_device_link_add_cxpd_iommu(struct kgsl_device *device, struct platform_device *pdev)
-{
-	struct device_node *phandle;
-	struct platform_device *iommu_pdev;
-
-	phandle = of_parse_phandle(pdev->dev.of_node, "iommus", 0);
-
-	if (!phandle)
-		return -ENOENT;
-
-	iommu_pdev = of_find_device_by_node(phandle);
-
-	if (!iommu_pdev) {
-		of_node_put(phandle);
-		return -ENOENT;
-	}
-
-	/*
-	 * As part of runtime_resume PM callback, the smmu driver resets the device.
-	 * This creates problems if GPU is active and runtime_resume callback of
-	 * iommu device kicks in. Hence, add device link between the CX power domain
-	 * and iommu device to keep the iommu device active when GPU is active. This
-	 * is not needed when using downstream driver with qcom addons because reset
-	 * of the device is done only during resume PM callback.
-	 */
-	if (!device_link_add(device->pwrctrl.cx_pd, &iommu_pdev->dev, DL_FLAG_PM_RUNTIME |
-				DL_FLAG_AUTOREMOVE_SUPPLIER))
-		dev_err(device->dev,
-				"Unable to create device link between cxpd and iommu\n");
-
-	put_device(&iommu_pdev->dev);
-	of_node_put(phandle);
-
-	return 0;
-}
-#else
-static int kgsl_device_link_add_cxpd_iommu(struct kgsl_device *device, struct platform_device *pdev)
-{
-	return 0;
-}
-#endif
-
-static int kgsl_pwrctrl_probe_cx_gdsc(struct kgsl_device *device, struct platform_device *pdev)
+int kgsl_pwrctrl_probe_regulators(struct kgsl_device *device,
+		struct platform_device *pdev)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
-		/* Get virtual device handle for CX GDSC to control it */
-		struct device *cx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "cx");
+	pwr->cx_gdsc = devm_regulator_get(&pdev->dev, "vddcx");
+	if (IS_ERR(pwr->cx_gdsc)) {
+		if (PTR_ERR(pwr->cx_gdsc) != -EPROBE_DEFER)
+			dev_err(&pdev->dev, "Couldn't get the vddcx gdsc\n");
+		return PTR_ERR(pwr->cx_gdsc);
+	}
 
-		if (IS_ERR_OR_NULL(cx_pd)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(cx_pd),
-					"Failed to attach cx power domain\n");
-			return IS_ERR(cx_pd) ? PTR_ERR(cx_pd) : -EINVAL;
-		}
-		pwr->cx_pd = cx_pd;
-
-		return kgsl_device_link_add_cxpd_iommu(device, pdev);
-	} else {
-		struct regulator *cx_regulator = devm_regulator_get(&pdev->dev, "vddcx");
-
-		if (IS_ERR(cx_regulator)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(cx_regulator),
-					"Couldn't get the vddcx\n");
-			return PTR_ERR(cx_regulator);
-		}
-		pwr->cx_regulator = cx_regulator;
+	pwr->gx_gdsc = devm_regulator_get(&pdev->dev, "vdd");
+	if (IS_ERR(pwr->gx_gdsc)) {
+		if (PTR_ERR(pwr->gx_gdsc) != -EPROBE_DEFER)
+			dev_err(&pdev->dev, "Couldn't get the vdd gdsc\n");
+		return PTR_ERR(pwr->gx_gdsc);
 	}
 
 	return 0;
-}
-
-static int kgsl_pwrctrl_probe_gx_gdsc(struct kgsl_device *device, struct platform_device *pdev)
-{
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-
-	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
-		/* Get virtual device handle for GX GDSC to control it */
-		struct device *gx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "gx");
-
-		if (IS_ERR_OR_NULL(gx_pd)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(gx_pd),
-					"Failed to attach gx power domain\n");
-			return IS_ERR(gx_pd) ? PTR_ERR(gx_pd) : -EINVAL;
-		}
-		pwr->gx_pd = gx_pd;
-	} else {
-		struct regulator *gx_regulator = devm_regulator_get(&pdev->dev, "vdd");
-
-		if (IS_ERR(gx_regulator)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(gx_regulator),
-					"Couldn't get the vdd\n");
-			return PTR_ERR(gx_regulator);
-		}
-		pwr->gx_regulator = gx_regulator;
-	}
-
-	return 0;
-}
-
-int kgsl_pwrctrl_probe_gdscs(struct kgsl_device *device, struct platform_device *pdev)
-{
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int ret;
-
-	ret = kgsl_pwrctrl_probe_cx_gdsc(device, pdev);
-	if (ret)
-		return ret;
-
-	ret = kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
-	if (ret && pwr->cx_pd) {
-		dev_pm_domain_detach(pwr->cx_pd, false);
-		pwr->cx_pd = NULL;
-	}
-
-	return ret;
 }
 
 static int kgsl_cx_gdsc_event(struct notifier_block *nb,
@@ -1579,18 +1424,12 @@ static int kgsl_cx_gdsc_event(struct notifier_block *nb,
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
 	u32 val;
 
-	if (!pwr->cx_gdsc_wait)
+	if (!(event & REGULATOR_EVENT_DISABLE) || !pwr->cx_gdsc_wait)
 		return 0;
 
-	if (pwr->cx_pd && (event != GENPD_NOTIFY_OFF))
-		return 0;
-
-	if (pwr->cx_regulator && !(event & REGULATOR_EVENT_DISABLE))
-		return 0;
-
-	if (pwr->cx_gdsc_offset) {
-		if (kgsl_regmap_read_poll_timeout(&device->regmap, pwr->cx_gdsc_offset,
-			val, !(val & BIT(31)), 100, 100 * 1000))
+	if (pwr->cx_cfg_gdsc_offset) {
+		if (kgsl_regmap_read_poll_timeout(&device->regmap, pwr->cx_cfg_gdsc_offset,
+			val, (val & BIT(15)), 100, 100 * 1000))
 			dev_err(device->dev, "GPU CX wait timeout.\n");
 	}
 
@@ -1600,18 +1439,16 @@ static int kgsl_cx_gdsc_event(struct notifier_block *nb,
 	return 0;
 }
 
-static int kgsl_register_gdsc_notifier(struct kgsl_device *device)
+int kgsl_register_gdsc_notifier(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	if (!pwr->cx_regulator && !pwr->cx_pd)
-		return 0;
+	if (!IS_ERR_OR_NULL(pwr->cx_gdsc)) {
+		pwr->cx_gdsc_nb.notifier_call = kgsl_cx_gdsc_event;
+		return devm_regulator_register_notifier(pwr->cx_gdsc, &pwr->cx_gdsc_nb);
+	}
 
-	pwr->cx_gdsc_nb.notifier_call = kgsl_cx_gdsc_event;
-	if (pwr->cx_regulator)
-		return devm_regulator_register_notifier(pwr->cx_regulator, &pwr->cx_gdsc_nb);
-
-	return dev_pm_genpd_add_notifier(pwr->cx_pd, &pwr->cx_gdsc_nb);
+	return 0;
 }
 
 static int kgsl_pwrctrl_pwrrail(struct kgsl_device *device, bool state)
@@ -1636,18 +1473,18 @@ static int kgsl_pwrctrl_pwrrail(struct kgsl_device *device, bool state)
 			trace_kgsl_rail(device, state);
 
 			/* Set the parent in retention voltage to disable CPR interrupts */
-			kgsl_regulator_set_voltage(device->dev, pwr->gx_regulator_parent,
-					pwr->gx_regulator_parent_min_corner);
+			kgsl_regulator_set_voltage(device->dev, pwr->gx_gdsc_parent,
+					pwr->gx_gdsc_parent_min_corner);
 
 			kgsl_pwrctrl_disable_gx_gdsc(device);
 
 			/* Remove the vote for the vdd parent supply */
-			kgsl_regulator_set_voltage(device->dev, pwr->gx_regulator_parent, 0);
+			kgsl_regulator_set_voltage(device->dev, pwr->gx_gdsc_parent, 0);
 
 			kgsl_pwrctrl_disable_cx_gdsc(device);
 		}
 	} else {
-		status = enable_gdscs(device);
+		status = enable_regulators(device);
 		kgsl_mmu_send_tlb_hint(&device->mmu, false);
 	}
 
@@ -1658,19 +1495,27 @@ void kgsl_pwrctrl_irq(struct kgsl_device *device, bool state)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
+	if (!(device->freq_limiter_intr_num || pwr->interrupt_num))
+		return;
+
 	if (state) {
 		if (!test_and_set_bit(KGSL_PWRFLAGS_IRQ_ON,
 			&pwr->power_flags)) {
 			trace_kgsl_irq(device, state);
-			enable_irq(pwr->interrupt_num);
+			if (pwr->interrupt_num > 0)
+				enable_irq(pwr->interrupt_num);
+			if (device->freq_limiter_intr_num > 0)
+				enable_irq(device->freq_limiter_intr_num);
 		}
 	} else {
 		if (test_and_clear_bit(KGSL_PWRFLAGS_IRQ_ON,
 			&pwr->power_flags)) {
 			trace_kgsl_irq(device, state);
-			if (in_interrupt())
+			if (device->freq_limiter_intr_num > 0)
+				disable_irq(device->freq_limiter_intr_num);
+			if (in_interrupt() && (pwr->interrupt_num > 0))
 				disable_irq_nosync(pwr->interrupt_num);
-			else
+			else if (pwr->interrupt_num > 0)
 				disable_irq(pwr->interrupt_num);
 		}
 	}
@@ -1827,26 +1672,24 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	_isense_clk_set_rate(pwr, pwr->num_pwrlevels - 1);
 
-	if (of_property_read_bool(pdev->dev.of_node, "vddcx-supply") ||
-		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "cx") >= 0))
-		kgsl_pwrctrl_probe_cx_gdsc(device, pdev);
+	if (of_property_read_bool(pdev->dev.of_node, "vddcx-supply"))
+		pwr->cx_gdsc = devm_regulator_get(&pdev->dev, "vddcx");
 
-	if (of_property_read_bool(pdev->dev.of_node, "vdd-supply") ||
-		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "gx") >= 0))
-		kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
+	if (of_property_read_bool(pdev->dev.of_node, "vdd-supply"))
+		pwr->gx_gdsc = devm_regulator_get(&pdev->dev, "vdd");
 
 	if (of_property_read_bool(pdev->dev.of_node, "vdd-parent-supply")) {
-		pwr->gx_regulator_parent = devm_regulator_get(&pdev->dev,
+		pwr->gx_gdsc_parent = devm_regulator_get(&pdev->dev,
 				"vdd-parent");
-		if (IS_ERR(pwr->gx_regulator_parent)) {
+		if (IS_ERR(pwr->gx_gdsc_parent)) {
 			dev_err(device->dev,
 				"Failed to get vdd-parent regulator:%ld\n",
-				PTR_ERR(pwr->gx_regulator_parent));
+				PTR_ERR(pwr->gx_gdsc_parent));
 			return -ENODEV;
 		}
 		if (of_property_read_u32(pdev->dev.of_node,
 					"vdd-parent-min-corner",
-					&pwr->gx_regulator_parent_min_corner)) {
+					&pwr->gx_gdsc_parent_min_corner)) {
 			dev_err(device->dev,
 				"vdd-parent-min-corner not found\n");
 			return -ENODEV;
@@ -1879,17 +1722,6 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
 
 	pm_runtime_disable(&device->pdev->dev);
-
-	if (pwr->cx_pd) {
-		dev_pm_genpd_remove_notifier(pwr->cx_pd);
-		dev_pm_domain_detach(pwr->cx_pd, false);
-		pwr->cx_pd = NULL;
-	}
-
-	if (pwr->gx_pd) {
-		dev_pm_domain_detach(pwr->gx_pd, false);
-		pwr->gx_pd = NULL;
-	}
 }
 
 void kgsl_idle_check(struct work_struct *work)
@@ -2104,7 +1936,7 @@ static int _wake(struct kgsl_device *device)
 		kgsl_pwrctrl_axi(device, true);
 		kgsl_pwrscale_wake(device);
 		kgsl_pwrctrl_irq(device, true);
-		trace_gpu_frequency(
+		KGSL_TRACE_GPU_FREQ(
 			pwr->pwrlevels[pwr->active_pwrlevel].gpu_freq/1000, 0);
 
 		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
@@ -2195,7 +2027,7 @@ _slumber(struct kgsl_device *device)
 		device->ftbl->stop(device);
 		kgsl_pwrctrl_disable(device);
 		kgsl_pwrscale_sleep(device);
-		trace_gpu_frequency(0, 0);
+		KGSL_TRACE_GPU_FREQ(0, 0);
 		kgsl_pwrctrl_set_state(device, KGSL_STATE_SLUMBER);
 		break;
 	case KGSL_STATE_SUSPEND:
@@ -2205,7 +2037,7 @@ _slumber(struct kgsl_device *device)
 		break;
 	case KGSL_STATE_AWARE:
 		kgsl_pwrctrl_disable(device);
-		trace_gpu_frequency(0, 0);
+		KGSL_TRACE_GPU_FREQ(0, 0);
 		kgsl_pwrctrl_set_state(device, KGSL_STATE_SLUMBER);
 		break;
 	default:
@@ -2307,6 +2139,9 @@ void kgsl_pwrctrl_set_state(struct kgsl_device *device,
 	device->state = state;
 	device->requested_state = KGSL_STATE_NONE;
 
+	if (state == KGSL_STATE_SLUMBER)
+		device->pwrctrl.wake_on_touch = false;
+
 	spin_lock(&device->submit_lock);
 	if (state == KGSL_STATE_ACTIVE)
 		device->skip_inline_submit = false;
@@ -2396,6 +2231,23 @@ int kgsl_pwrctrl_set_default_gpu_pwrlevel(struct kgsl_device *device)
 
 	/* Request adjusted DCVS level */
 	return device->ftbl->gpu_clock_set(device, pwr->active_pwrlevel);
+}
+
+u32 kgsl_pwrctrl_get_acv_perfmode_lvl(struct kgsl_device *device, u32 ddr_freq)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int i;
+
+	if (!ddr_freq)
+		return (pwr->ddr_table_count - 1);
+
+	for (i = 0; i < pwr->ddr_table_count; i++) {
+		if (pwr->ddr_table[i] >= ddr_freq)
+			return i;
+	}
+
+	/* If DDR frequency is not found, vote perfmode for highest DDR level */
+	return (pwr->ddr_table_count - 1);
 }
 
 int kgsl_gpu_num_freqs(void)

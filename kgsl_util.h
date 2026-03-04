@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023,2025 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _KGSL_UTIL_H_
@@ -14,6 +14,7 @@
 #define KGSL_A6XX_DEVICE "kgsl_a6xx_device"
 #define KGSL_GEN7_DEVICE "kgsl_gen7_device"
 #define KGSL_HWSCHED_DEVICE "kgsl_hwsched_device"
+#define KGSL_GEN8_DEVICE "kgsl_gen8_device"
 
 #define KGSL_SCRATCH_ENTRY "kgsl_scratch"
 #define KGSL_MEMSTORE_ENTRY "kgsl_memstore"
@@ -106,12 +107,16 @@ int kgsl_hwlock(struct cpu_gpu_lock *lock);
 void kgsl_hwunlock(struct cpu_gpu_lock *lock);
 
 /**
- * kgsl_genpd_is_enabled - Check whether genpd is enabled or not
- * @dev: Power domain handle
+ * kgsl_regulator_disable_wait - Disable a regulator and wait for it
+ * @reg: A &struct regulator handle
+ * @timeout: Time to wait (in milliseconds)
  *
- * Return: True if genpd is enabled otherwise false.
+ * Disable the regulator and wait @timeout milliseconds for it to enter the
+ * disabled state.
+ *
+ * Return: True if the regulator was disabled or false if it timed out
  */
-bool kgsl_genpd_is_enabled(struct device *dev);
+bool kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout);
 
 /**
  * kgsl_of_clk_by_name - Return a clock device for a given name
@@ -235,9 +240,9 @@ static inline void kgsl_remove_from_minidump(char *name, u64 virt_addr, u64 phy_
 }
 
 static inline int kgsl_add_va_to_minidump(struct device *dev, const char *name, void *ptr,
-               size_t size)
+		size_t size)
 {
-       return 0;
+	return 0;
 }
 
 static inline void kgsl_qcom_va_md_register(struct kgsl_device *device)
@@ -247,27 +252,6 @@ static inline void kgsl_qcom_va_md_register(struct kgsl_device *device)
 static inline void kgsl_qcom_va_md_unregister(struct kgsl_device *device)
 {
 }
-#endif
-
-#ifdef CONFIG_QCOM_KGSL_UPSTREAM
-static inline int qcom_scm_pas_shutdown_retry(u32 peripheral)
-{
-	return -EINVAL;
-}
-
-static inline int qcom_scm_kgsl_set_smmu_lpac_aperture(
-                               unsigned int num_context_bank)
-{
-       return -EINVAL;
-}
-
-/**
- * kgsl_get_ddrtype - Type of ddr on the current device
- *
- * Return: non-zero positive value on success or negative
- * error code cast to u64 on failure.
- */
-u64 kgsl_get_ddrtype(void);
 #endif
 
 /**

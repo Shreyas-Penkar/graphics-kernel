@@ -1,13 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #ifndef __ADRENO_A6XX_GMU_H
 #define __ADRENO_A6XX_GMU_H
 
 #include <linux/mailbox_client.h>
-#include <linux/soc/qcom/qcom_aoss.h>
 
 #include "adreno_a6xx_hfi.h"
 #include "kgsl_gmu_core.h"
@@ -59,8 +58,6 @@ struct a6xx_gmu_device {
 	u32 freqs[GMU_MAX_PWRLEVELS];
 	/** @vlvls: Array of GMU voltage levels */
 	u32 vlvls[GMU_MAX_PWRLEVELS];
-	/** @qmp: Pointer to qmp sturct used for AOP messages*/
-	struct qmp *qmp;
 	struct kgsl_mailbox mailbox;
 	bool preallocations;
 	/** @gmu_globals: Array to store gmu global buffers */
@@ -68,6 +65,8 @@ struct a6xx_gmu_device {
 	/** @global_entries: To keep track of number of gmu buffers */
 	u32 global_entries;
 	struct gmu_vma_entry *vma;
+	/** @num_vmas: Number of entries in the @vma array */
+	u32 num_vmas;
 	unsigned int log_wptr_retention;
 	/** @cm3_fault: whether gmu received a cm3 fault interrupt */
 	atomic_t cm3_fault;
@@ -258,7 +257,7 @@ int a6xx_gmu_memory_init(struct adreno_device *adreno_dev);
  * @gmu: Pointer to the a6xx gmu device
  * @flag: Boolean to enable or disable acd in aop
  *
- * This function enables or disables gpu acd feature using mailbox or qmp
+ * This function enables or disables gpu acd feature using mailbox
  */
 void a6xx_gmu_aop_send_acd_state(struct a6xx_gmu_device *gmu, bool flag);
 

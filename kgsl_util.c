@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023,2025 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 
@@ -12,33 +12,35 @@
 #include <linux/firmware.h>
 #include <linux/ktime.h>
 #include <linux/of_address.h>
-#include <linux/pm_domain.h>
-#include <linux/version.h>
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-#include <linux/firmware/qcom/qcom_scm.h>
-#else
 #include <linux/qcom_scm.h>
-#endif
-#ifdef CONFIG_QCOM_KGSL_UPSTREAM
-#include <linux/firmware/qcom/qcom_scm_addon.h>
-#endif
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/string.h>
+#include <linux/version.h>
+#include <soc/qcom/minidump.h>
 
 #include "adreno.h"
 #include "kgsl_util.h"
 
-bool kgsl_genpd_is_enabled(struct device *dev)
+bool kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
 {
-	struct generic_pm_domain *genpd;
+	ktime_t tout = ktime_add_us(ktime_get(), timeout * 1000);
 
-	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(dev->pm_domain))
-		return false;
+	if (IS_ERR_OR_NULL(reg))
+		return true;
 
-	genpd = pd_to_genpd(dev->pm_domain);
-	return (genpd->status == GENPD_STATE_ON);
+	regulator_disable(reg);
+
+	for (;;) {
+		if (!regulator_is_enabled(reg))
+			return true;
+
+		if (ktime_compare(ktime_get(), tout) > 0)
+			return (!regulator_is_enabled(reg));
+
+		usleep_range((100 >> 2) + 1, 100);
+	}
 }
 
 struct clk *kgsl_of_clk_by_name(struct clk_bulk_data *clks, int count,
@@ -227,54 +229,7 @@ void kgsl_hwunlock(struct cpu_gpu_lock *lock)
 	lock->cpu_req = 0;
 }
 
-#if IS_ENABLED(CONFIG_QCOM_KGSL_UPSTREAM)
-u64 kgsl_get_ddrtype(void)
-{
-	int ret = -EINVAL;
-	u64 ddr_type;
-	struct device_node *root_node;
-	struct device_node *mem_node = NULL;
-
-	root_node = of_find_node_by_path("/");
-
-	if (!root_node) {
-		pr_err("kgsl: Unable to find device tree root node\n");
-		return (u64)ret;
-	}
-
-	do {
-		mem_node = of_get_next_child(root_node, mem_node);
-		if (of_node_name_prefix(mem_node, "memory"))
-			break;
-	} while (mem_node);
-
-	of_node_put(root_node);
-	if (!mem_node) {
-		pr_err("kgsl: Unable to find device tree memory node\n");
-		return (u64)ret;
-	}
-
-	ret = of_property_read_u64(mem_node, "ddr_device_type", &ddr_type);
-
-	of_node_put(mem_node);
-	if (ret) {
-		pr_err("kgsl: ddr_device_type read error %d\n", ret);
-		return (u64)ret;
-	}
-
-	return ddr_type;
-}
-#else
-#include <soc/qcom/of_common.h>
-u64 kgsl_get_ddrtype(void)
-{
-	return (u64)of_fdt_get_ddrtype();
-}
-#endif
-
 #if IS_ENABLED(CONFIG_QCOM_VA_MINIDUMP)
-#include <soc/qcom/minidump.h>
-
 void kgsl_add_to_minidump(char *name, u64 virt_addr, u64 phy_addr, size_t size)
 {
 	struct md_region md_entry = {0};

@@ -44,6 +44,17 @@ def kgsl_get_srcs():
         "adreno_gen7_ringbuffer.c",
         "adreno_gen7_rpmh.c",
         "adreno_gen7_snapshot.c",
+        "adreno_gen8.c",
+        "adreno_gen8_gmu.c",
+        "adreno_gen8_gmu_snapshot.c",
+        "adreno_gen8_hfi.c",
+        "adreno_gen8_hwsched.c",
+        "adreno_gen8_hwsched_hfi.c",
+        "adreno_gen8_perfcounter.c",
+        "adreno_gen8_preempt.c",
+        "adreno_gen8_ringbuffer.c",
+        "adreno_gen8_rpmh.c",
+        "adreno_gen8_snapshot.c",
         "adreno_hwsched.c",
         "adreno_ioctl.c",
         "adreno_perfcounter.c",
@@ -84,8 +95,7 @@ def external_deps(target, variant):
     # Add msm_hw_fence in the dependency and defconfig lists for targets that use it
     if target in [ "pineapple" ]:
         deplist = deplist + [
-            "//vendor/qcom/opensource/mm-drivers/hw_fence:{}_msm_hw_fence".format(tv),
-            "//vendor/qcom/opensource/mm-drivers/hw_fence:hw_fence_headers".format(tv)
+            "//vendor/qcom/opensource/mm-drivers/hw_fence:{}_msm_hw_fence".format(tv)
             ]
         defconfigs = defconfigs + [
             "//vendor/qcom/opensource/mm-drivers/hw_fence:defconfig"

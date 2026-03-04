@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/iopoll.h>
@@ -19,6 +19,7 @@ static const struct of_device_id gmu_match_table[] = {
 	{ .compatible = "qcom,gpu-gmu", .data = &a6xx_gmu_driver },
 	{ .compatible = "qcom,gpu-rgmu", .data = &a6xx_rgmu_driver },
 	{ .compatible = "qcom,gen7-gmu", .data = &gen7_gmu_driver },
+	{ .compatible = "qcom,gen8-gmu", .data = &gen8_gmu_driver },
 	{},
 };
 
@@ -185,10 +186,18 @@ int gmu_core_timed_poll_check(struct kgsl_device *device,
 		val, (val & mask) == expected_ret, 100, timeout_ms * 1000);
 }
 
+void gmu_core_send_tlb_hint(struct kgsl_device *device, bool val)
+{
+	const struct gmu_dev_ops *ops = GMU_DEVICE_OPS(device);
+
+	if (ops && ops->send_tlb_hint)
+		ops->send_tlb_hint(device, val);
+}
+
 int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memdesc,
 		u64 gmuaddr, int attrs)
 {
-	size_t mapped;
+	ssize_t mapped;
 
 	if (!memdesc->pages) {
 		mapped = kgsl_mmu_map_sg(domain, gmuaddr, memdesc->sgt->sgl,
@@ -207,7 +216,10 @@ int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memde
 		sg_free_table(&sgt);
 	}
 
-	return mapped == 0 ? -ENOMEM : 0;
+	if (!mapped)
+		mapped = -ENOMEM;
+
+	return (mapped < 0) ? mapped : 0;
 }
 
 void gmu_core_dev_force_first_boot(struct kgsl_device *device)
@@ -260,20 +272,12 @@ static void stream_trace_data(struct gmu_trace_packet *pkt)
 void gmu_core_process_trace_data(struct kgsl_device *device,
 	struct device *dev, struct kgsl_gmu_trace *trace)
 {
-	struct gmu_trace_header *trace_hdr;
-	u32 size, *buffer;
+	struct gmu_trace_header *trace_hdr = trace->md->hostptr;
+	u32 size, *buffer = trace->md->hostptr;
 	struct gmu_trace_packet *pkt;
 	u16 seq_num, num_pkts = 0;
-	u32 ridx, widx;
-
-	if (IS_ERR_OR_NULL(trace->md))
-		return;
-
-	trace_hdr = trace->md->hostptr;
-	buffer = trace->md->hostptr;
-
-	ridx = readl(&trace_hdr->read_index);
-	widx = readl(&trace_hdr->write_index);
+	u32 ridx = readl(&trace_hdr->read_index);
+	u32 widx = readl(&trace_hdr->write_index);
 
 	if (ridx == widx)
 		return;
@@ -357,10 +361,12 @@ void gmu_core_trace_header_init(struct kgsl_gmu_trace *trace)
 
 void gmu_core_reset_trace_header(struct kgsl_gmu_trace *trace)
 {
-	if (!trace->reset_hdr || IS_ERR_OR_NULL(trace->md))
+	struct gmu_trace_header *hdr = trace->md->hostptr;
+
+	if (!trace->reset_hdr)
 		return;
 
-	memset(trace->md->hostptr, 0, sizeof(struct gmu_trace_header));
+	memset(hdr, 0, sizeof(struct gmu_trace_header));
 	/* Reset sequence number to detect trace packet loss */
 	trace->seq_num = 0;
 	gmu_core_trace_header_init(trace);

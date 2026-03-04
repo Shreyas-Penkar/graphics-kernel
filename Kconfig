@@ -2,7 +2,7 @@
 config QCOM_KGSL
 	tristate "Qualcomm Technologies, Inc. 3D Graphics driver"
 	depends on ARCH_QCOM
-	depends on NVMEM_QCOM_QFPROM
+	depends on NVMEM_QCOM_QFPROM || QCOM_QFPROM
 	select QCOM_MDT_LOADER
 	select INTERVAL_TREE
 	select TRACE_GPU_MEM
@@ -118,9 +118,3 @@ config QCOM_KGSL_HIBERNATION
 	  Say 'Y' to enable hibernation support in kgsl. If enabled, kgsl
 	  will register necessary power manager callbacks to support
 	  hibernation.
-
-config QCOM_KGSL_UPSTREAM
-	bool "Enable KGSL compilation with upstream kernel"
-	help
-	  Say 'Y' to enable kgsl compilation with upstream kernel. If enabled,
-	  all downstream dependencies are stubbed out.

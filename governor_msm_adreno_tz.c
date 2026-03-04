@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2010-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2025, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/errno.h>
 #include <linux/devfreq.h>
@@ -13,16 +13,9 @@
 #include <linux/io.h>
 #include <linux/ftrace.h>
 #include <linux/mm.h>
-#include <linux/version.h>
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-#include <linux/firmware/qcom/qcom_scm.h>
-#else
 #include <linux/qcom_scm.h>
-#endif
-#ifdef CONFIG_QCOM_KGSL_UPSTREAM
-#include <linux/firmware/qcom/qcom_scm_addon.h>
-#endif
 #include <asm/cacheflush.h>
+#include <linux/qtee_shmbridge.h>
 
 #include "governor.h"
 #include "msm_adreno_devfreq.h"
@@ -59,6 +52,8 @@ static DEFINE_SPINLOCK(suspend_lock);
 #define TZ_V2_INIT_CA_ID_64        0xC
 #define TZ_V2_UPDATE_WITH_CA_ID_64 0xD
 
+#define TZ_DCVS_TUNING_ID          0xE
+
 #define TAG "msm_adreno_tz: "
 
 static u64 suspend_time;
@@ -68,7 +63,7 @@ static unsigned long acc_total, acc_relative_busy;
 /*
  * Returns GPU suspend time in millisecond.
  */
-static u64 suspend_time_ms(void)
+u64 suspend_time_ms(void)
 {
 	u64 suspend_sampling_time;
 	u64 time_diff = 0;
@@ -91,7 +86,7 @@ static ssize_t gpu_load_show(struct device *dev,
 	/*
 	 * Average out the samples taken since last read
 	 * This will keep the average value in sync with
-	 * with the client sampling duration.
+	 * the client sampling duration.
 	 */
 	spin_lock(&sample_lock);
 	if (acc_total)
@@ -168,7 +163,7 @@ static const struct device_attribute *adreno_tz_attr_list[] = {
 		NULL
 };
 
-static void compute_work_load(struct devfreq_dev_status *stats,
+void compute_work_load(struct devfreq_dev_status *stats,
 		struct devfreq_msm_adreno_tz_data *priv,
 		struct devfreq *devfreq)
 {
@@ -228,88 +223,6 @@ static int __secure_tz_update_entry3(int level, s64 total_time, s64 busy_time,
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_QCOM_TZMEM)
-#include <linux/firmware/qcom/qcom_tzmem.h>
-
-static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
-			unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			unsigned int *version, u32 size_version)
-{
-	int ret;
-	phys_addr_t paddr;
-	struct qcom_tzmem_pool_config pool_config;
-	static struct qcom_tzmem_pool *tzmem_pool;
-
-	if (!qcom_scm_dcvs_core_available())
-		return -EINVAL;
-
-	memset(&pool_config, 0, sizeof(pool_config));
-	pool_config.initial_size = PAGE_ALIGN(size_pwrlevels);
-	pool_config.policy = QCOM_TZMEM_POLICY_STATIC;
-	pool_config.max_size = PAGE_ALIGN(size_pwrlevels);
-
-	tzmem_pool = qcom_tzmem_pool_new(&pool_config);
-	if (IS_ERR(tzmem_pool)) {
-		pr_err(TAG "tz: Failed to create qcom_tzmem_pool %d\n", PTR_ERR(tzmem_pool));
-		return PTR_ERR(tzmem_pool);
-	}
-
-	void *tzmem = qcom_tzmem_alloc(tzmem_pool,
-				PAGE_ALIGN(size_pwrlevels), GFP_KERNEL);
-	if (!tzmem) {
-		ret = -ENOMEM;
-		goto free_tzmem;
-	}
-
-	paddr = qcom_tzmem_to_phys(tzmem);
-
-	memcpy(tzmem, tz_pwrlevels, size_pwrlevels);
-	/* Ensure memcpy completes execution */
-	mb();
-
-	ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
-
-	if (ret)
-		goto free_tzmem;
-
-	priv->is_64 = true;
-
-	 /*
-	  * Initialize context aware feature, if enabled. If context
-	  * aware initialization fails, just print an error message
-	  * and return success as normal DCVS will still work.
-	  */
-	if (!priv->ctxt_aware_enable)
-		goto free_tzmem;
-
-	if (!qcom_scm_dcvs_ca_available()) {
-		pr_warn(TAG "tz: context aware DCVS not supported\n");
-		priv->ctxt_aware_enable = false;
-		goto free_tzmem;
-	}
-
-	((unsigned int*)tzmem)[0] = priv->bin.ctxt_aware_target_pwrlevel;
-	((unsigned int*)tzmem)[1] = priv->bin.ctxt_aware_busy_penalty;
-	/* Ensure writes are completed */
-	mb();
-
-	ret = qcom_scm_dcvs_init_ca_v2(paddr, 2 * sizeof(unsigned int));
-
-	if (ret) {
-		pr_err(TAG "tz: context aware DCVS init failed %d\n", ret);
-		priv->ctxt_aware_enable = false;
-		ret = 0;
-	}
-
-free_tzmem:
-	if (tzmem)
-		qcom_tzmem_free(tzmem);
-	qcom_tzmem_pool_free(tzmem_pool);
-
-	return ret;
-}
-
-#else
 static int tz_init_ca(struct device *dev,
 	struct devfreq_msm_adreno_tz_data *priv)
 {
@@ -417,7 +330,6 @@ static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
 
 	return ret;
 }
-#endif
 
 static inline int devfreq_get_freq_level(struct devfreq *devfreq,
 	unsigned long freq)
@@ -602,8 +514,7 @@ static int tz_handler(struct devfreq *devfreq, unsigned int event, void *data)
 	int result;
 	struct device_node *node = devfreq->dev.parent->of_node;
 
-	if (!(of_device_is_compatible(node, "qcom,kgsl-3d0") ||
-		of_device_is_compatible(node, "qcom,kgsl")))
+	if (!of_device_is_compatible(node, "qcom,kgsl-3d0"))
 		return -EINVAL;
 
 	switch (event) {

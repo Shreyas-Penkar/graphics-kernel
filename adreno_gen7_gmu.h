@@ -1,13 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #ifndef __ADRENO_GEN7_GMU_H
 #define __ADRENO_GEN7_GMU_H
 
 #include <linux/mailbox_client.h>
-#include <linux/soc/qcom/qcom_aoss.h>
 
 #include "adreno_gen7_hfi.h"
 #include "kgsl_gmu_core.h"
@@ -70,14 +69,14 @@ struct gen7_gmu_device {
 	u32 freqs[GMU_MAX_PWRLEVELS];
 	/** @vlvls: Array of GMU voltage levels */
 	u32 vlvls[GMU_MAX_PWRLEVELS];
-	/** @qmp: Pointer to qmp sturct used for AOP messages*/
-	struct qmp *qmp;
 	struct kgsl_mailbox mailbox;
 	/** @gmu_globals: Array to store gmu global buffers */
 	struct kgsl_memdesc gmu_globals[GMU_KERNEL_ENTRIES];
 	/** @global_entries: To keep track of number of gmu buffers */
 	u32 global_entries;
 	struct gmu_vma_entry *vma;
+	/** @num_vmas: Number of entries in the @vma array */
+	u32 num_vmas;
 	unsigned int log_wptr_retention;
 	/** @cm3_fault: whether gmu received a cm3 fault interrupt */
 	atomic_t cm3_fault;
@@ -106,6 +105,8 @@ struct gen7_gmu_device {
 	void __iomem *rdpm_cx_virt;
 	/** @rdpm_mx_virt: Pointer where the RDPM MX block is mapped */
 	void __iomem *rdpm_mx_virt;
+	/** @pdc_cfg_base: Base address of PDC cfg registers */
+	void __iomem *pdc_cfg_base;
 	/** @num_oob_perfcntr: Number of active oob_perfcntr requests */
 	u32 num_oob_perfcntr;
 	/** @acd_debug_val: DVM value to calibrate ACD for a level */
@@ -300,7 +301,7 @@ int gen7_gmu_memory_init(struct adreno_device *adreno_dev);
  * @gmu: Pointer to the gen7 gmu device
  * @flag: Boolean to enable or disable acd in aop
  *
- * This function enables or disables gpu acd feature using mailbox or qmp
+ * This function enables or disables gpu acd feature using mailbox
  */
 void gen7_gmu_aop_send_acd_state(struct gen7_gmu_device *gmu, bool flag);
 

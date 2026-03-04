@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/clk-provider.h>
@@ -12,7 +12,6 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/regulator/consumer.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
@@ -484,26 +483,34 @@ static void a6xx_rgmu_disable_clks(struct adreno_device *adreno_dev)
 {
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int  ret;
 
-	/*
-	 * This is based on the assumption that GMU is the only one controlling
-	 * the GX HS. This code path is the only client voting for GX from linux
-	 * kernel.
-	 */
-	if (!a6xx_rgmu_gx_is_on(adreno_dev))
-		goto done;
+	/* Check GX GDSC is status */
+	if (a6xx_rgmu_gx_is_on(adreno_dev)) {
 
-	/*
-	 * Switch gx gdsc control from GMU to CPU force non-zero reference
-	 * count in clk driver so next disable call will turn off the GDSC
-	 */
-	kgsl_pwrctrl_enable_gx_gdsc(device);
-	kgsl_pwrctrl_disable_gx_gdsc(device);
+		if (IS_ERR_OR_NULL(pwr->gx_gdsc))
+			return;
 
-	if (a6xx_rgmu_gx_is_on(adreno_dev))
-		dev_err(&rgmu->pdev->dev, "gx is stuck on\n");
+		/*
+		 * Switch gx gdsc control from RGMU to CPU. Force non-zero
+		 * reference count in clk driver so next disable call will
+		 * turn off the GDSC.
+		 */
+		ret = regulator_enable(pwr->gx_gdsc);
+		if (ret)
+			dev_err(&rgmu->pdev->dev,
+					"Fail to enable gx gdsc:%d\n", ret);
 
-done:
+		ret = regulator_disable(pwr->gx_gdsc);
+		if (ret)
+			dev_err(&rgmu->pdev->dev,
+					"Fail to disable gx gdsc:%d\n", ret);
+
+		if (a6xx_rgmu_gx_is_on(adreno_dev))
+			dev_err(&rgmu->pdev->dev, "gx is stuck on\n");
+	}
+
 	clk_bulk_disable_unprepare(rgmu->num_clks, rgmu->clks);
 }
 
@@ -706,9 +713,6 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
-	/* Clear any GPU faults that might have been left over */
-	adreno_clear_gpu_fault(adreno_dev);
-
 	adreno_set_active_ctxs_null(adreno_dev);
 
 	ret = kgsl_mmu_start(device);
@@ -787,6 +791,9 @@ static int a6xx_rgmu_boot(struct adreno_device *adreno_dev)
 	}
 
 	a6xx_rgmu_irq_enable(adreno_dev);
+
+	/* Clear any GPU faults that might have been left over */
+	adreno_clear_gpu_fault(adreno_dev);
 
 	ret = a6xx_rgmu_fw_start(adreno_dev, GMU_COLD_BOOT);
 	if (ret)
@@ -1085,11 +1092,7 @@ no_gx_power:
 
 	adreno_ringbuffer_stop(adreno_dev);
 
-	if (!IS_ERR_OR_NULL(adreno_dev->gpu_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpu_llc_slice);
-
-	if (!IS_ERR_OR_NULL(adreno_dev->gpuhtw_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpuhtw_llc_slice);
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
@@ -1112,6 +1115,8 @@ int a6xx_rgmu_reset(struct adreno_device *adreno_dev)
 	a6xx_rgmu_suspend(adreno_dev);
 
 	a6xx_reset_preempt_records(adreno_dev);
+
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
@@ -1293,6 +1298,8 @@ int a6xx_rgmu_device_probe(struct platform_device *pdev,
 
 	adreno_dev = &a6xx_dev->adreno_dev;
 
+	adreno_dev->irq_mask = A6XX_INT_MASK;
+
 	ret = a6xx_probe_common(pdev, adreno_dev, chipid, gpucore);
 	if (ret)
 		return ret;
@@ -1306,8 +1313,6 @@ int a6xx_rgmu_device_probe(struct platform_device *pdev,
 	INIT_WORK(&device->idle_check_ws, rgmu_idle_check);
 
 	timer_setup(&device->idle_timer, rgmu_idle_timer, 0);
-
-	adreno_dev->irq_mask = A6XX_INT_MASK;
 
 	return 0;
 }
@@ -1331,8 +1336,8 @@ static int a6xx_rgmu_probe(struct kgsl_device *device,
 
 	rgmu->pdev = pdev;
 
-	/* Set up RGMU gdscs */
-	ret = kgsl_pwrctrl_probe_gdscs(device, pdev);
+	/* Set up RGMU regulators */
+	ret = kgsl_pwrctrl_probe_regulators(device, pdev);
 	if (ret)
 		return ret;
 

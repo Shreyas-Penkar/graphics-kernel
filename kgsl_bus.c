@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023,2025 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <dt-bindings/interconnect/qcom,icc.h>
 #include <linux/interconnect.h>
 #include <linux/of.h>
+#include <soc/qcom/of_common.h>
 
 #include "kgsl_bus.h"
 #include "kgsl_device.h"
 #include "kgsl_trace.h"
-#include "kgsl_util.h"
 
 
 static u32 _ab_buslevel_update(struct kgsl_pwrctrl *pwr,
@@ -97,12 +97,6 @@ int kgsl_bus_update(struct kgsl_device *device,
 	return device->ftbl->gpu_bus_set(device, buslevel, ab);
 }
 
-#ifdef CONFIG_QCOM_KGSL_UPSTREAM
-void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel)
-{
-	icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS);
-}
-#else
 void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel)
 {
 	if (buslevel == pwr->pwrlevels[0].bus_max)
@@ -110,7 +104,6 @@ void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel)
 	else
 		icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS);
 }
-#endif
 
 static void validate_pwrlevels(struct kgsl_device *device, u32 *ibs,
 		int count)
@@ -174,12 +167,12 @@ int kgsl_bus_init(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int count;
-	u64 ddr = kgsl_get_ddrtype();
+	int ddr = of_fdt_get_ddrtype();
 
-	if (!IS_ERR_VALUE(ddr)) {
+	if (ddr >= 0) {
 		char str[32];
 
-		snprintf(str, sizeof(str), "qcom,bus-table-ddr%llu", ddr);
+		snprintf(str, sizeof(str), "qcom,bus-table-ddr%d", ddr);
 
 		pwr->ddr_table = kgsl_bus_get_table(pdev, str, &count);
 		if (!IS_ERR(pwr->ddr_table))

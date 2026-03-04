@@ -13,8 +13,6 @@ ifeq ($(CONFIG_QTI_QUIN_GVM),)
 	endif
 endif
 
-include $(KGSL_PATH)/config/gki_k2c.conf
-
 ifeq ($(CONFIG_ARCH_WAIPIO), y)
 	include $(KGSL_PATH)/config/gki_waipiodisp.conf
 endif
@@ -26,6 +24,9 @@ ifeq ($(CONFIG_ARCH_PINEAPPLE), y)
 endif
 ifeq ($(CONFIG_ARCH_BLAIR), y)
 	include $(KGSL_PATH)/config/gki_blair.conf
+endif
+ifeq ($(CONFIG_ARCH_PITTI), y)
+	include $(KGSL_PATH)/config/gki_pitti.conf
 endif
 ifeq ($(CONFIG_ARCH_SA8155), y)
 	include $(KGSL_PATH)/config/gki_sa8155.conf
@@ -128,6 +129,17 @@ msm_kgsl-y += \
 	adreno_gen7_ringbuffer.o \
 	adreno_gen7_rpmh.o \
 	adreno_gen7_snapshot.o \
+	adreno_gen8.o \
+	adreno_gen8_gmu.o \
+	adreno_gen8_gmu_snapshot.o \
+	adreno_gen8_hfi.o \
+	adreno_gen8_hwsched.o \
+	adreno_gen8_hwsched_hfi.o \
+	adreno_gen8_perfcounter.o \
+	adreno_gen8_preempt.o \
+	adreno_gen8_ringbuffer.o \
+	adreno_gen8_rpmh.o \
+	adreno_gen8_snapshot.o \
 	adreno_hwsched.o \
 	adreno_ioctl.o \
 	adreno_perfcounter.o \

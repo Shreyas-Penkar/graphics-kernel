@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
-#include <dt-bindings/power/qcom-rpmpd.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/delay.h>
@@ -17,7 +17,6 @@
 #include <linux/qcom-iommu-util.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/sysfs.h>
 #include <linux/mailbox/qmp.h>
 #include <soc/qcom/cmd-db.h>
@@ -598,16 +597,13 @@ void a6xx_gmu_disable_gdsc(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	/* ADRENO_QUIRK_CX_GDSC quirk is not support for genpd */
-	WARN_ON_ONCE(pwr->cx_pd && ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC));
-
-	if (pwr->cx_regulator && ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
-		regulator_set_mode(pwr->cx_regulator, REGULATOR_MODE_IDLE);
+	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
+		regulator_set_mode(pwr->cx_gdsc, REGULATOR_MODE_IDLE);
 
 	kgsl_pwrctrl_disable_cx_gdsc(device);
 
-	if (pwr->cx_regulator && ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
-		regulator_set_mode(pwr->cx_regulator, REGULATOR_MODE_NORMAL);
+	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
+		regulator_set_mode(pwr->cx_gdsc, REGULATOR_MODE_NORMAL);
 }
 
 int a6xx_gmu_device_start(struct adreno_device *adreno_dev)
@@ -679,10 +675,10 @@ int a6xx_rscc_wakeup_sequence(struct adreno_device *adreno_dev)
 	if (!test_bit(GMU_PRIV_RSCC_SLEEP_DONE, &gmu->flags))
 		return 0;
 	 /* A660 has a replacement register */
-	if (adreno_is_a662(adreno_dev) || adreno_is_a621(adreno_dev) ||
-			adreno_is_a663(adreno_dev) || adreno_is_a623(adreno_dev))
+	if (adreno_is_a662(adreno_dev) || adreno_is_a621(adreno_dev))
 		gmu_core_regread(device, A662_GPU_CC_GX_DOMAIN_MISC3, &val);
-	else if (adreno_is_a660(ADRENO_DEVICE(device)))
+	else if (adreno_is_a660(ADRENO_DEVICE(device)) ||
+			adreno_is_a663(adreno_dev))
 		gmu_core_regread(device, A6XX_GPU_CC_GX_DOMAIN_MISC3, &val);
 	else
 		gmu_core_regread(device, A6XX_GPU_CC_GX_DOMAIN_MISC, &val);
@@ -788,7 +784,7 @@ static int find_vma_block(struct a6xx_gmu_device *gmu, u32 addr, u32 size)
 {
 	int i;
 
-	for (i = 0; i < GMU_MEM_TYPE_MAX; i++) {
+	for (i = 0; i < gmu->num_vmas; i++) {
 		struct gmu_vma_entry *vma = &gmu->vma[i];
 
 		if ((addr >= vma->start) &&
@@ -1839,13 +1835,23 @@ static int a6xx_gmu_init(struct adreno_device *adreno_dev)
 
 static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 {
+	int ret = 0;
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
 	/* If SPTP_RAC is on, turn off SPTP_RAC HS */
 	a6xx_gmu_sptprac_disable(adreno_dev);
 
 	/* Disconnect GPU from BUS is not needed if CX GDSC goes off later */
+
+	/*
+	 * GEMNOC can enter power collapse state during GPU power down sequence.
+	 * This could abort CX GDSC collapse. Assert Qactive to avoid this.
+	 */
+	if ((adreno_is_a662(adreno_dev) || adreno_is_a621(adreno_dev) ||
+			adreno_is_a635(adreno_dev)))
+		gmu_core_regwrite(device, A6XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF, 0x1);
 
 	/* Check no outstanding RPMh voting */
 	a6xx_complete_rpmh_votes(adreno_dev, GPU_RESET_TIMEOUT);
@@ -1877,40 +1883,55 @@ static void a6xx_gmu_pwrctrl_suspend(struct adreno_device *adreno_dev)
 	if (a6xx_gmu_gx_is_on(adreno_dev))
 		kgsl_regwrite(device, A6XX_RBBM_SW_RESET_CMD, 0x1);
 
+	/* Make sure above writes are posted before turning off power resources */
+	wmb();
+
 	/* Allow the software reset to complete */
 	udelay(100);
 
 	/*
 	 * This is based on the assumption that GMU is the only one controlling
-	 * the GX HS. This code path is the only client voting for GX from linux
-	 * kernel.
+	 * the GX HS. This code path is the only client voting for GX through
+	 * the regulator interface.
 	 */
-	if (!a6xx_gmu_gx_is_on(adreno_dev))
-		return;
+	if (pwr->gx_gdsc) {
+		if (a6xx_gmu_gx_is_on(adreno_dev)) {
+			/* Switch gx gdsc control from GMU to CPU
+			 * force non-zero reference count in clk driver
+			 * so next disable call will turn
+			 * off the GDSC
+			 */
+			ret = regulator_enable(pwr->gx_gdsc);
+			if (ret)
+				dev_err(&gmu->pdev->dev,
+					"suspend fail: gx enable %d\n", ret);
 
-	/*
-	 * Switch gx gdsc control from GMU to CPU force non-zero reference
-	 * count in clk driver so next disable call will turn off the GDSC
-	 */
-	kgsl_pwrctrl_enable_gx_gdsc(device);
+			/*
+			 * Toggle the loop_en bit, across disabling the gx gdsc,
+			 * with a delay of 10 XO cycles before disabling gx
+			 * gdsc. This is to prevent CPR measurements from
+			 * failing.
+			 */
+			if (adreno_is_a660(adreno_dev)) {
+				gmu_core_regrmw(device, A6XX_GPU_CPR_FSM_CTL,
+					1, 0);
+				ndelay(520);
+			}
 
-	/*
-	 * Toggle the loop_en bit, across disabling the gx gdsc, with a delay
-	 * of 10 XO cycles before disabling gx gdsc. This is to prevent CPR
-	 * measurements from failing.
-	 */
-	if (adreno_is_a660(adreno_dev)) {
-		gmu_core_regrmw(device, A6XX_GPU_CPR_FSM_CTL, 1, 0);
-		ndelay(520);
+			ret = regulator_disable(pwr->gx_gdsc);
+			if (ret)
+				dev_err(&gmu->pdev->dev,
+					"suspend fail: gx disable %d\n", ret);
+
+			if (adreno_is_a660(adreno_dev))
+				gmu_core_regrmw(device, A6XX_GPU_CPR_FSM_CTL,
+					1, 1);
+
+			if (a6xx_gmu_gx_is_on(adreno_dev))
+				dev_err(&gmu->pdev->dev,
+					"gx is stuck on\n");
+		}
 	}
-
-	kgsl_pwrctrl_disable_gx_gdsc(device);
-
-	if (adreno_is_a660(adreno_dev))
-		gmu_core_regrmw(device, A6XX_GPU_CPR_FSM_CTL, 1, 1);
-
-	if (a6xx_gmu_gx_is_on(adreno_dev))
-		dev_err(&gmu->pdev->dev, "gx is stuck on\n");
 }
 
 /*
@@ -1969,6 +1990,15 @@ static int a6xx_gmu_notify_slumber(struct adreno_device *adreno_dev)
 out:
 	/* Make sure the fence is in ALLOW mode */
 	gmu_core_regwrite(device, A6XX_GMU_AO_AHB_FENCE_CTRL, 0);
+
+	/*
+	 * GEMNOC can enter power collapse state during GPU power down sequence.
+	 * This could abort CX GDSC collapse. Assert Qactive to avoid this.
+	 */
+	if ((adreno_is_a662(adreno_dev) || adreno_is_a621(adreno_dev) ||
+			adreno_is_a635(adreno_dev)))
+		gmu_core_regwrite(device, A6XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF, 0x1);
+
 	return ret;
 }
 
@@ -2035,7 +2065,7 @@ static int a6xx_gmu_dcvs_set(struct adreno_device *adreno_dev,
 
 	if (ret) {
 		dev_err_ratelimited(&gmu->pdev->dev,
-			"Failed to set GPU perf idx %d, bw idx %d\n",
+			"Failed to set GPU perf idx %u, bw idx %u\n",
 			req.freq, req.bw);
 
 		/*
@@ -2100,7 +2130,7 @@ void a6xx_gmu_send_nmi(struct kgsl_device *device, bool force)
 	 * Do not send NMI if the SMMU is stalled because GMU will not be able
 	 * to save cm3 state to DDR.
 	 */
-	if (a6xx_gmu_gx_is_on(adreno_dev) && a6xx_is_smmu_stalled(device)) {
+	if (a6xx_gmu_gx_is_on(adreno_dev) && adreno_smmu_is_stalled(adreno_dev)) {
 		dev_err(&gmu->pdev->dev,
 			"Skipping NMI because SMMU is stalled\n");
 		return;
@@ -2282,33 +2312,26 @@ void a6xx_gmu_snapshot(struct adreno_device *adreno_dev,
 
 void a6xx_gmu_aop_send_acd_state(struct a6xx_gmu_device *gmu, bool flag)
 {
+	struct qmp_pkt msg;
 	char msg_buf[36];
 	u32 size;
 	int ret;
 
-	if (!gmu->qmp && !gmu->mailbox.channel)
+	if (IS_ERR_OR_NULL(gmu->mailbox.channel))
 		return;
 
 	size = scnprintf(msg_buf, sizeof(msg_buf),
 			"{class: gpu, res: acd, val: %d}", flag);
 
 	/* mailbox controller expects 4-byte aligned buffer */
-	size = ALIGN((size + 1), SZ_4);
+	msg.size = ALIGN((size + 1), SZ_4);
+	msg.data = msg_buf;
 
-	if (gmu->qmp) {
-		ret = qmp_send(gmu->qmp, msg_buf, size);
-	} else {
-		struct qmp_pkt msg;
-
-		msg.size = size;
-		msg.data = msg_buf;
-
-		ret = mbox_send_message(gmu->mailbox.channel, &msg);
-	}
+	ret = mbox_send_message(gmu->mailbox.channel, &msg);
 
 	if (ret < 0)
 		dev_err(&gmu->pdev->dev,
-			"AOP send message failed: %d\n", ret);
+			"AOP mbox send message failed: %d\n", ret);
 }
 
 int a6xx_gmu_enable_clks(struct adreno_device *adreno_dev, u32 level)
@@ -2408,6 +2431,9 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
 	icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
 
+	/* Clear any GPU faults that might have been left over */
+	adreno_clear_gpu_fault(adreno_dev);
+
 	ret = a6xx_gmu_device_start(adreno_dev);
 	if (ret)
 		goto err;
@@ -2498,6 +2524,9 @@ static int a6xx_gmu_boot(struct adreno_device *adreno_dev)
 
 	a6xx_gmu_irq_enable(adreno_dev);
 
+	/* Clear any GPU faults that might have been left over */
+	adreno_clear_gpu_fault(adreno_dev);
+
 	ret = a6xx_gmu_device_start(adreno_dev);
 	if (ret)
 		goto err;
@@ -2562,7 +2591,7 @@ static int a6xx_gmu_acd_set(struct kgsl_device *device, bool val)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 
-	if (!gmu->qmp && !gmu->mailbox.channel)
+	if (IS_ERR_OR_NULL(gmu->mailbox.channel))
 		return -EINVAL;
 
 	/* Don't do any unneeded work if ACD is already in the correct state */
@@ -2571,6 +2600,21 @@ static int a6xx_gmu_acd_set(struct kgsl_device *device, bool val)
 
 	/* Power cycle the GPU for changes to take effect */
 	return adreno_power_cycle(adreno_dev, set_acd, &val);
+}
+
+static void a6xx_send_tlb_hint(struct kgsl_device *device, bool val)
+{
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
+
+	if (!gmu->domain)
+		return;
+
+#if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
+	qcom_skip_tlb_management(&gmu->pdev->dev, val);
+#endif
+	if (!val)
+		iommu_flush_iotlb_all(gmu->domain);
 }
 
 static const struct gmu_dev_ops a6xx_gmudev = {
@@ -2584,6 +2628,7 @@ static const struct gmu_dev_ops a6xx_gmudev = {
 	.acd_set = a6xx_gmu_acd_set,
 	.force_first_boot = a6xx_gmu_force_first_boot,
 	.send_nmi = a6xx_gmu_send_nmi,
+	.send_tlb_hint = a6xx_send_tlb_hint,
 };
 
 static int a6xx_gmu_bus_set(struct adreno_device *adreno_dev, int buslevel,
@@ -2608,7 +2653,7 @@ static int a6xx_gmu_bus_set(struct adreno_device *adreno_dev, int buslevel,
 		pwr->cur_ab = ab;
 	}
 
-	trace_kgsl_buslevel(device, pwr->active_pwrlevel, buslevel, ab);
+	trace_kgsl_buslevel(device, pwr->active_pwrlevel, pwr->cur_buslevel, pwr->cur_ab);
 	return ret;
 }
 
@@ -2639,21 +2684,10 @@ static void a6xx_free_gmu_globals(struct a6xx_gmu_device *gmu)
 	gmu->global_entries = 0;
 }
 
-static int a6xx_gmu_aop_messaging_init(struct adreno_device *adreno_dev,
+static int a6xx_gmu_aop_mailbox_init(struct adreno_device *adreno_dev,
 		struct a6xx_gmu_device *gmu)
 {
 	struct kgsl_mailbox *mailbox = &gmu->mailbox;
-	int ret;
-
-	if (of_find_property(gmu->pdev->dev.of_node, "qcom,qmp", NULL)) {
-		gmu->qmp = qmp_get(&gmu->pdev->dev);
-		ret = PTR_ERR_OR_ZERO(gmu->qmp);
-		if (ret) {
-			gmu->qmp = NULL;
-			return ret;
-		}
-		goto done;
-	}
 
 	mailbox->client.dev = &gmu->pdev->dev;
 	mailbox->client.tx_block = true;
@@ -2661,19 +2695,14 @@ static int a6xx_gmu_aop_messaging_init(struct adreno_device *adreno_dev,
 	mailbox->client.knows_txdone = false;
 
 	mailbox->channel = mbox_request_channel(&mailbox->client, 0);
-	ret = PTR_ERR_OR_ZERO(mailbox->channel);
-	if (ret) {
-		mailbox->channel = NULL;
-		return ret;
-	}
+	if (IS_ERR(mailbox->channel))
+		return PTR_ERR(mailbox->channel);
 
-done:
 	adreno_dev->acd_enabled = true;
-
 	return 0;
 }
 
-static int a6xx_gmu_acd_probe(struct kgsl_device *device,
+static void a6xx_gmu_acd_probe(struct kgsl_device *device,
 		struct a6xx_gmu_device *gmu, struct device_node *node)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
@@ -2684,7 +2713,7 @@ static int a6xx_gmu_acd_probe(struct kgsl_device *device,
 	int ret, i, cmd_idx = 0;
 
 	if (!ADRENO_FEATURE(adreno_dev, ADRENO_ACD))
-		return 0;
+		return;
 
 	cmd->hdr = CREATE_MSG_HDR(H2F_MSG_ACD_TBL, HFI_MSG_CMD);
 
@@ -2706,17 +2735,14 @@ static int a6xx_gmu_acd_probe(struct kgsl_device *device,
 	}
 
 	if (!cmd->enable_by_level)
-		return 0;
+		return;
 
 	cmd->num_levels = cmd_idx;
 
-	ret = a6xx_gmu_aop_messaging_init(adreno_dev, gmu);
-
+	ret = a6xx_gmu_aop_mailbox_init(adreno_dev, gmu);
 	if (ret)
-		dev_err_probe(&gmu->pdev->dev, ret,
-				"AOP messaging init failed: %d\n");
-
-	return ret == -EPROBE_DEFER ? ret: 0;
+		dev_err(&gmu->pdev->dev,
+			"AOP mailbox init failed: %d\n", ret);
 }
 
 static int a6xx_gmu_reg_probe(struct adreno_device *adreno_dev)
@@ -2820,10 +2846,7 @@ void a6xx_gmu_remove(struct kgsl_device *device)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 
-	if (gmu->qmp)
-		qmp_put(gmu->qmp);
-
-	if (gmu->mailbox.channel)
+	if (!IS_ERR_OR_NULL(gmu->mailbox.channel))
 		mbox_free_channel(gmu->mailbox.channel);
 
 	adreno_dev->acd_enabled = false;
@@ -2922,8 +2945,8 @@ int a6xx_gmu_probe(struct kgsl_device *device,
 	/* Setup any rdpm register ranges */
 	a6xx_gmu_rdpm_probe(gmu, device);
 
-	/* Set up GMU gdscs */
-	ret = kgsl_pwrctrl_probe_gdscs(device, pdev);
+	/* Set up GMU regulators */
+	ret = kgsl_pwrctrl_probe_regulators(device, pdev);
 	if (ret)
 		return ret;
 
@@ -2936,10 +2959,13 @@ int a6xx_gmu_probe(struct kgsl_device *device,
 	if (ret)
 		goto error;
 
-	if (adreno_is_a650_family(adreno_dev))
+	if (adreno_is_a650_family(adreno_dev)) {
 		gmu->vma = a6xx_gmu_vma;
-	else
+		gmu->num_vmas = ARRAY_SIZE(a6xx_gmu_vma);
+	} else {
 		gmu->vma = a6xx_gmu_vma_legacy;
+		gmu->num_vmas = ARRAY_SIZE(a6xx_gmu_vma_legacy);
+	}
 
 	/* Map and reserve GMU CSRs registers */
 	ret = a6xx_gmu_reg_probe(adreno_dev);
@@ -2960,9 +2986,7 @@ int a6xx_gmu_probe(struct kgsl_device *device,
 		gmu->idle_level = GPU_HW_ACTIVE;
 	}
 
-	ret = a6xx_gmu_acd_probe(device, gmu, pdev->dev.of_node);
-	if (ret)
-		goto error;
+	a6xx_gmu_acd_probe(device, gmu, pdev->dev.of_node);
 
 	set_bit(GMU_ENABLED, &device->gmu_core.flags);
 
@@ -3128,7 +3152,7 @@ static void a6xx_fusa_init(struct adreno_device *adreno_dev)
 	void __iomem *fusa_virt = NULL;
 	struct resource *res;
 
-	if (!(adreno_is_a663(adreno_dev) || adreno_is_a623(adreno_dev)))
+	if (!adreno_is_a663(adreno_dev))
 		return;
 
 	res = platform_get_resource_byname(device->pdev,
@@ -3154,9 +3178,6 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
-
-	/* Clear any GPU faults that might have been left over */
-	adreno_clear_gpu_fault(adreno_dev);
 
 	adreno_set_active_ctxs_null(adreno_dev);
 
@@ -3435,11 +3456,7 @@ no_gx_power:
 
 	adreno_ringbuffer_stop(adreno_dev);
 
-	if (!IS_ERR_OR_NULL(adreno_dev->gpu_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpu_llc_slice);
-
-	if (!IS_ERR_OR_NULL(adreno_dev->gpuhtw_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpuhtw_llc_slice);
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(GMU_PRIV_GPU_STARTED, &gmu->flags);
 
@@ -3699,6 +3716,8 @@ int a6xx_gmu_device_probe(struct platform_device *pdev,
 
 	adreno_dev = &a6xx_dev->adreno_dev;
 
+	adreno_dev->irq_mask = A6XX_INT_MASK;
+
 	ret = a6xx_probe_common(pdev, adreno_dev, chipid, gpucore);
 	if (ret)
 		return ret;
@@ -3712,8 +3731,6 @@ int a6xx_gmu_device_probe(struct platform_device *pdev,
 	INIT_WORK(&device->idle_check_ws, gmu_idle_check);
 
 	timer_setup(&device->idle_timer, gmu_idle_timer, 0);
-
-	adreno_dev->irq_mask = A6XX_INT_MASK;
 
 	return 0;
 }
@@ -3732,6 +3749,8 @@ int a6xx_gmu_reset(struct adreno_device *adreno_dev)
 	a6xx_gmu_suspend(adreno_dev);
 
 	a6xx_reset_preempt_records(adreno_dev);
+
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(GMU_PRIV_GPU_STARTED, &gmu->flags);
 

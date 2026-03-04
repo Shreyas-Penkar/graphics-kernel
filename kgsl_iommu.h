@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __KGSL_IOMMU_H
 #define __KGSL_IOMMU_H
@@ -173,21 +173,23 @@ struct kgsl_iommu {
 	u32 cb0_offset;
 	/** @pagesize: Size of each context bank register space */
 	u32 pagesize;
-	/** @cx_regulator: CX regulator handle in case the IOMMU needs it */
-	struct regulator *cx_regulator;
+	/** @cx_gdsc: CX GDSC handle in case the IOMMU needs it */
+	struct regulator *cx_gdsc;
 };
 
 /*
  * struct kgsl_iommu_pt - Iommu pagetable structure private to kgsl driver
- * @domain: Pointer to the iommu domain that contains the iommu pagetable
+ * @base: Container of the base kgsl pagetable
  * @ttbr0: register value to set when using this pagetable
+ * @pgtbl_ops: Pagetable operations for mapping/unmapping buffers
+ * @info: Pagetable info used to allocate pagetable operations
  */
 struct kgsl_iommu_pt {
 	struct kgsl_pagetable base;
 	u64 ttbr0;
 
 	struct io_pgtable_ops *pgtbl_ops;
-	struct io_pgtable_cfg cfg;
+	struct qcom_io_pgtable_info info;
 };
 
 /**
@@ -197,6 +199,16 @@ struct kgsl_iommu_pt {
  * Return: 0 on success or negative on failure.
  */
 int kgsl_set_smmu_aperture(struct kgsl_device *device,
+		struct kgsl_iommu_context *context);
+
+/**
+ * kgsl_set_smmu_lpac_aperture - set SMMU Aperture for LPAC context
+ * @device: Pointer to the KGSL device
+ * @context: Pointer to the LPAC iommu context
+ *
+ * Return: 0 on success or negative on failure.
+ */
+int kgsl_set_smmu_lpac_aperture(struct kgsl_device *device,
 		struct kgsl_iommu_context *context);
 
 #endif
